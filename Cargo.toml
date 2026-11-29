@@ -1,7 +1,7 @@
 [package]
 name = "talaan-webhook"
 description = "CloudEvents 1.0 webhooks for Talaan, HMAC-SHA256 signed"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.88"
 license = "Apache-2.0"
@@ -10,7 +10,7 @@ readme = "README.md"
 keywords = ["ldap", "directory", "talaan"]
 
 [dependencies]
-talaan-core = { git = "https://github.com/talaan-dev/talaan-core", tag = "v0.1.1" }
+talaan-core = { version = "0.2.0", git = "https://github.com/talaan-dev/talaan-core", tag = "v0.2.0" }
 hex = "0.4.3"
 hmac = "0.13.0"
 humantime = "2.4.0"

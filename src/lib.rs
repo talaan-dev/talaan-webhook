@@ -1,5 +1,5 @@
 //! Outbound webhooks as CloudEvents 1.0 (structured JSON mode), HMAC-SHA256 signed.
-//! Best effort: a bounded queue and a few retries. Consumers that must not miss a change
+//! Best effort: a bounded queue per receiver and a few retries. Consumers that must not miss a change
 //! read the durable feed at `/api/v1/events?after=<seq>` instead.
 
 use hmac::{Hmac, KeyInit, Mac};
@@ -23,7 +23,8 @@ pub struct WebhookTarget {
 }
 
 pub struct Webhooks {
-    tx: mpsc::Sender<DirectoryEvent>,
+    /// One queue per target, so a slow or failing receiver never delays the others.
+    queues: Vec<mpsc::Sender<DirectoryEvent>>,
     observer: Arc<dyn Observer>,
 }
 
@@ -58,26 +59,28 @@ impl Webhooks {
         source: String,
         observer: Arc<dyn Observer>,
     ) -> Arc<Self> {
-        let (tx, mut rx) = mpsc::channel::<DirectoryEvent>(QUEUE);
-        let obs = observer.clone();
-        tokio::spawn(async move {
-            let client = reqwest::Client::builder()
-                .timeout(Duration::from_secs(10))
-                .build()
-                .expect("reqwest client");
-            while let Some(ev) = rx.recv().await {
-                let body = serde_json::to_vec(&cloud_event(&ev, &source)).expect("json");
-                // shortcut: one target at a time, in order; a slow target delays the rest.
-                for t in &targets {
-                    let ok = deliver(&client, t, &body).await;
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(10))
+            .build()
+            .expect("reqwest client");
+        let mut queues = Vec::with_capacity(targets.len());
+        for t in targets {
+            let (tx, mut rx) = mpsc::channel::<DirectoryEvent>(QUEUE);
+            let (client, source, obs) = (client.clone(), source.clone(), observer.clone());
+            // Each target receives events in log order.
+            tokio::spawn(async move {
+                while let Some(ev) = rx.recv().await {
+                    let body = serde_json::to_vec(&cloud_event(&ev, &source)).expect("json");
+                    let ok = deliver(&client, &t, &body).await;
                     obs.webhook(if ok { "delivered" } else { "failed" });
                     if !ok {
                         tracing::warn!(url = %t.url, seq = ev.seq, "webhook delivery failed");
                     }
                 }
-            }
-        });
-        Arc::new(Self { tx, observer })
+            });
+            queues.push(tx);
+        }
+        Arc::new(Self { queues, observer })
     }
 }
 
@@ -105,8 +108,10 @@ async fn deliver(client: &reqwest::Client, t: &WebhookTarget, body: &[u8]) -> bo
 
 impl EventSink for Webhooks {
     fn publish(&self, ev: &DirectoryEvent) {
-        if self.tx.try_send(ev.clone()).is_err() {
-            self.observer.webhook("dropped");
+        for q in &self.queues {
+            if q.try_send(ev.clone()).is_err() {
+                self.observer.webhook("dropped");
+            }
         }
     }
 }
@@ -129,6 +134,7 @@ mod tests {
                     .with("userPassword", &["h"])
                     .with("uid", &["a"]),
             ),
+            from: None,
         };
         let ce = cloud_event(&ev, "talaan://test");
         assert_eq!(ce["specversion"], "1.0");
