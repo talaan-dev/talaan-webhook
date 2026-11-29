@@ -4,7 +4,7 @@ All notable changes to this project are documented here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
 [Semantic Versioning](https://semver.org/).
 
-## [0.3.0] - unreleased
+## [0.3.0] - 2026-11-30
 
 ### Changed
 - The CloudEvent `id` is now stable, `<seq>-<at_ms>`, instead of a random UUID: the same change always has the
