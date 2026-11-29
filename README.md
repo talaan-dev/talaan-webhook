@@ -7,7 +7,7 @@ change history. Outbound webhooks for every directory change, as CloudEvents 1.0
 
 ```toml
 [dependencies]
-talaan-webhook = { git = "https://github.com/talaan-dev/talaan-webhook", tag = "v0.1.0" }
+talaan-webhook = { git = "https://github.com/talaan-dev/talaan-webhook", tag = "v0.1.1" }
 ```
 
 License: Apache-2.0
