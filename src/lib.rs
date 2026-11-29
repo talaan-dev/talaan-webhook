@@ -34,7 +34,9 @@ pub fn cloud_event(ev: &DirectoryEvent, source: &str) -> serde_json::Value {
         humantime::format_rfc3339_millis(UNIX_EPOCH + Duration::from_millis(ev.at_ms)).to_string();
     json!({
         "specversion": "1.0",
-        "id": uuid::Uuid::new_v4().to_string(),
+        // Stable, so a receiver can drop an event sent twice (a cluster resends after a leader
+        // change). The time keeps it unique if a log is ever rebuilt from seq 1.
+        "id": format!("{}-{}", ev.seq, ev.at_ms),
         "source": source,
         "type": format!("talaan.entry.{}", ev.kind.as_str()),
         "subject": ev.dn,
@@ -139,6 +141,8 @@ mod tests {
         let ce = cloud_event(&ev, "talaan://test");
         assert_eq!(ce["specversion"], "1.0");
         assert_eq!(ce["type"], "talaan.entry.added");
+        assert_eq!(ce["id"], "7-0", "the same event always gets the same id");
+        assert_eq!(cloud_event(&ev, "talaan://x")["id"], ce["id"]);
         assert_eq!(ce["time"], "1970-01-01T00:00:00.000Z");
         assert!(!ce.to_string().to_lowercase().contains("userpassword"));
         // RFC 4231 test case 2.
