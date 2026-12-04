@@ -6,6 +6,8 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-05
+
 ### Added
 - Every delivery carries `x-talaan-timestamp: <unix seconds>`, the time of that attempt (a retry gets a new one).
 - With a secret, every delivery carries `x-talaan-signature-256: t=<unix seconds>,v1=<hex>`: HMAC-SHA256 over
