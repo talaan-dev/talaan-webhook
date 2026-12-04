@@ -1,13 +1,15 @@
 //! Outbound webhooks as CloudEvents 1.0 (structured JSON mode), HMAC-SHA256 signed.
 //! Best effort: a bounded queue per receiver and a few retries. Consumers that must not miss a change
 //! read the durable feed at `/api/v1/events?after=<seq>` instead.
+//! Receivers verify deliveries with [`verify`]; see the README for the header format.
 
 use hmac::{Hmac, KeyInit, Mac};
 use serde::Deserialize;
 use serde_json::json;
 use sha2::Sha256;
+use std::fmt;
 use std::sync::Arc;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use talaan_core::{DirectoryEvent, EventSink, Observer, application::directory::redact_event};
 use tokio::sync::mpsc;
 
@@ -18,7 +20,8 @@ const ATTEMPTS: u32 = 4;
 #[serde(deny_unknown_fields)]
 pub struct WebhookTarget {
     pub url: String,
-    /// HMAC-SHA256 key; when set every delivery carries `X-Talaan-Signature: sha256=<hex>`.
+    /// HMAC-SHA256 key. When set, every delivery also carries `x-talaan-signature-256` and the
+    /// deprecated `x-talaan-signature`. Every delivery carries `x-talaan-timestamp`.
     pub secret: Option<String>,
 }
 
@@ -47,11 +50,113 @@ pub fn cloud_event(ev: &DirectoryEvent, source: &str) -> serde_json::Value {
     })
 }
 
+/// Deprecated body-only signature, kept unchanged for existing receivers.
 pub fn sign(secret: &str, body: &[u8]) -> String {
     let mut mac =
         Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC takes any key length");
     mac.update(body);
     format!("sha256={}", hex::encode(mac.finalize().into_bytes()))
+}
+
+/// HMAC-SHA256 over `<ts>.` followed by the raw body bytes.
+fn signed_mac(secret: &str, ts: &str, body: &[u8]) -> Hmac<Sha256> {
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(secret.as_bytes()).expect("HMAC takes any key length");
+    mac.update(ts.as_bytes());
+    mac.update(b".");
+    mac.update(body);
+    mac
+}
+
+/// The headers of one delivery attempt. `ts` is unix seconds of this attempt.
+fn delivery_headers(secret: Option<&str>, body: &[u8], ts: u64) -> Vec<(&'static str, String)> {
+    let ts = ts.to_string();
+    let mut headers = vec![("x-talaan-timestamp", ts.clone())];
+    if let Some(s) = secret {
+        let v1 = hex::encode(signed_mac(s, &ts, body).finalize().into_bytes());
+        headers.push(("x-talaan-signature", sign(s, body)));
+        headers.push(("x-talaan-signature-256", format!("t={ts},v1={v1}")));
+    }
+    headers
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerifyError {
+    /// A header is missing, repeated, not digits or not hex.
+    Malformed,
+    /// The signature does not match the secret, body and timestamp, or the two timestamps differ.
+    BadSignature,
+    /// The timestamp is more than the tolerance before `now`.
+    TooOld,
+    /// The timestamp is more than the tolerance after `now`.
+    TooNew,
+}
+
+impl fmt::Display for VerifyError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Malformed => "malformed webhook signature headers",
+            Self::BadSignature => "webhook signature does not match",
+            Self::TooOld => "webhook timestamp is too old",
+            Self::TooNew => "webhook timestamp is too far in the future",
+        })
+    }
+}
+
+impl std::error::Error for VerifyError {}
+
+/// Verifies a delivery. `timestamp_header` is `x-talaan-timestamp`, `signature_header` is
+/// `x-talaan-signature-256`, `now` is unix seconds, and `tolerance` is compared in whole seconds.
+pub fn verify(
+    secret: &str,
+    timestamp_header: &str,
+    signature_header: &str,
+    body: &[u8],
+    now: u64,
+    tolerance: Duration,
+) -> Result<(), VerifyError> {
+    let (mut t, mut v1) = (None, None);
+    for part in signature_header.split(',') {
+        let Some((key, v)) = part.split_once('=') else {
+            continue;
+        };
+        let slot = match key {
+            "t" => &mut t,
+            "v1" => &mut v1,
+            _ => continue,
+        };
+        if slot.replace(v).is_some() {
+            return Err(VerifyError::Malformed);
+        }
+    }
+    let (t, v1) = (
+        t.ok_or(VerifyError::Malformed)?,
+        v1.ok_or(VerifyError::Malformed)?,
+    );
+    // `parse` alone accepts a leading `+`, which would make the signed bytes ambiguous.
+    if !t.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(VerifyError::Malformed);
+    }
+    let ts: u64 = t.parse().map_err(|_| VerifyError::Malformed)?;
+    let tag = match hex::decode(v1) {
+        Ok(tag) if !tag.is_empty() => tag,
+        _ => return Err(VerifyError::Malformed),
+    };
+    // The signed timestamp is the only one used below; the header must agree with it.
+    if timestamp_header != t {
+        return Err(VerifyError::BadSignature);
+    }
+    signed_mac(secret, t, body)
+        .verify_slice(&tag)
+        .map_err(|_| VerifyError::BadSignature)?;
+    let tolerance = tolerance.as_secs();
+    if ts.abs_diff(now) <= tolerance {
+        Ok(())
+    } else if ts < now {
+        Err(VerifyError::TooOld)
+    } else {
+        Err(VerifyError::TooNew)
+    }
 }
 
 impl Webhooks {
@@ -91,12 +196,19 @@ async fn deliver(client: &reqwest::Client, t: &WebhookTarget, body: &[u8]) -> bo
         if attempt > 0 {
             tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
         }
+        // A fresh timestamp and signature for every attempt. A broken clock fails this attempt
+        // only; panicking here would end the target's delivery loop.
+        let Ok(ts) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+            tracing::warn!(url = %t.url, "system clock is before 1970; skipping this attempt");
+            continue;
+        };
+        let ts = ts.as_secs();
         let mut req = client
             .post(&t.url)
             .header("content-type", "application/cloudevents+json")
             .body(body.to_vec());
-        if let Some(s) = &t.secret {
-            req = req.header("x-talaan-signature", sign(s, body));
+        for (name, value) in delivery_headers(t.secret.as_deref(), body, ts) {
+            req = req.header(name, value);
         }
         match req.send().await {
             Ok(r) if r.status().is_success() => return true,
@@ -150,5 +262,116 @@ mod tests {
             sign("Jefe", b"what do ya want for nothing?"),
             "sha256=5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
         );
+    }
+
+    const BODY: &[u8] = b"what do ya want for nothing?";
+    const TS: u64 = 1_700_000_000;
+    const FIVE_MIN: Duration = Duration::from_secs(300);
+
+    /// Headers of one delivery signed with the key "Jefe" at `TS`.
+    fn signed(ts: u64) -> (String, String) {
+        let h = delivery_headers(Some("Jefe"), BODY, ts);
+        let get = |name| h.iter().find(|(n, _)| *n == name).unwrap().1.clone();
+        (get("x-talaan-timestamp"), get("x-talaan-signature-256"))
+    }
+
+    #[test]
+    fn signature_256_known_answer() {
+        // Derived outside this code: `printf '1700000000.' ; printf '%s' 'what do ya want for
+        // nothing?' | openssl dgst -sha256 -hmac Jefe`, cross-checked with Python's hmac module.
+        let (ts, sig) = signed(TS);
+        assert_eq!(ts, "1700000000");
+        assert_eq!(
+            sig,
+            "t=1700000000,v1=1cdd0650c8be1cb0974b1788d458b1e781206cfef59b85faafc582d2e182c57e"
+        );
+    }
+
+    #[test]
+    fn delivery_headers_keep_the_old_signature() {
+        let h = delivery_headers(Some("Jefe"), BODY, TS);
+        let old = h.iter().find(|(n, _)| *n == "x-talaan-signature").unwrap();
+        assert_eq!(old.1, sign("Jefe", BODY));
+        assert_eq!(
+            old.1,
+            "sha256=5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+        );
+        // No secret, no signatures; the timestamp is still sent.
+        let plain = delivery_headers(None, BODY, TS);
+        assert_eq!(
+            plain,
+            vec![("x-talaan-timestamp", "1700000000".to_string())]
+        );
+    }
+
+    #[test]
+    fn verify_accepts_a_good_delivery() {
+        let (ts, sig) = signed(TS);
+        assert_eq!(verify("Jefe", &ts, &sig, BODY, TS + 10, FIVE_MIN), Ok(()));
+    }
+
+    #[test]
+    fn verify_rejects_tampering() {
+        let (ts, sig) = signed(TS);
+        let now = TS;
+        assert_eq!(
+            verify("Jefe", &ts, &sig, b"tampered", now, FIVE_MIN),
+            Err(VerifyError::BadSignature)
+        );
+        assert_eq!(
+            verify("other", &ts, &sig, BODY, now, FIVE_MIN),
+            Err(VerifyError::BadSignature)
+        );
+        // Replay: a fresh timestamp header with an old, valid signature header.
+        assert_eq!(
+            verify("Jefe", "1700000600", &sig, BODY, 1_700_000_600, FIVE_MIN),
+            Err(VerifyError::BadSignature)
+        );
+        // The signed timestamp changed, the signature did not.
+        let forged = sig.replace("t=1700000000", "t=1700000600");
+        assert_eq!(
+            verify("Jefe", "1700000600", &forged, BODY, 1_700_000_600, FIVE_MIN),
+            Err(VerifyError::BadSignature)
+        );
+    }
+
+    #[test]
+    fn verify_enforces_the_tolerance_inclusively() {
+        let (ts, sig) = signed(TS);
+        assert_eq!(verify("Jefe", &ts, &sig, BODY, TS + 300, FIVE_MIN), Ok(()));
+        assert_eq!(
+            verify("Jefe", &ts, &sig, BODY, TS + 301, FIVE_MIN),
+            Err(VerifyError::TooOld)
+        );
+        assert_eq!(verify("Jefe", &ts, &sig, BODY, TS - 300, FIVE_MIN), Ok(()));
+        assert_eq!(
+            verify("Jefe", &ts, &sig, BODY, TS - 301, FIVE_MIN),
+            Err(VerifyError::TooNew)
+        );
+    }
+
+    #[test]
+    fn verify_rejects_malformed_headers() {
+        let (ts, sig) = signed(TS);
+        let v1 = sig.split_once(",v1=").unwrap().1.to_string();
+        let cases = [
+            "".to_string(),
+            format!("v1={v1}"),                           // no t
+            format!("t={TS}"),                            // no v1
+            format!("t={TS},t={TS},v1={v1}"),             // repeated t
+            format!("t={TS},v1={v1},v1={v1}"),            // repeated v1
+            format!("t=+{TS},v1={v1}"),                   // sign is not a digit
+            format!("t=,v1={v1}"),                        // empty t
+            format!("t=99999999999999999999999,v1={v1}"), // does not fit in u64
+            format!("t={TS},v1=zz"),                      // not hex
+            format!("t={TS},v1="),                        // empty tag
+        ];
+        for header in cases {
+            assert_eq!(
+                verify("Jefe", &ts, &header, BODY, TS, FIVE_MIN),
+                Err(VerifyError::Malformed),
+                "{header}"
+            );
+        }
     }
 }
