@@ -138,7 +138,10 @@ pub fn verify(
         return Err(VerifyError::Malformed);
     }
     let ts: u64 = t.parse().map_err(|_| VerifyError::Malformed)?;
-    let tag = hex::decode(v1).map_err(|_| VerifyError::Malformed)?;
+    let tag = match hex::decode(v1) {
+        Ok(tag) if !tag.is_empty() => tag,
+        _ => return Err(VerifyError::Malformed),
+    };
     // The signed timestamp is the only one used below; the header must agree with it.
     if timestamp_header != t {
         return Err(VerifyError::BadSignature);
@@ -193,11 +196,13 @@ async fn deliver(client: &reqwest::Client, t: &WebhookTarget, body: &[u8]) -> bo
         if attempt > 0 {
             tokio::time::sleep(Duration::from_secs(1 << attempt)).await;
         }
-        // A fresh timestamp and signature for every attempt.
-        let ts = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("clock before 1970")
-            .as_secs();
+        // A fresh timestamp and signature for every attempt. A broken clock fails this attempt
+        // only; panicking here would end the target's delivery loop.
+        let Ok(ts) = SystemTime::now().duration_since(UNIX_EPOCH) else {
+            tracing::warn!(url = %t.url, "system clock is before 1970; skipping this attempt");
+            continue;
+        };
+        let ts = ts.as_secs();
         let mut req = client
             .post(&t.url)
             .header("content-type", "application/cloudevents+json")
@@ -359,6 +364,7 @@ mod tests {
             format!("t=,v1={v1}"),                        // empty t
             format!("t=99999999999999999999999,v1={v1}"), // does not fit in u64
             format!("t={TS},v1=zz"),                      // not hex
+            format!("t={TS},v1="),                        // empty tag
         ];
         for header in cases {
             assert_eq!(

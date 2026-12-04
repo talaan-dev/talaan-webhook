@@ -9,7 +9,9 @@ All notable changes to this project are documented here. The format follows
 ### Added
 - Every delivery carries `x-talaan-timestamp: <unix seconds>`, the time of that attempt (a retry gets a new one).
 - With a secret, every delivery carries `x-talaan-signature-256: t=<unix seconds>,v1=<hex>`: HMAC-SHA256 over
-  `<t>.` followed by the raw body, so a receiver can reject replays. See "Verifying deliveries" in the README.
+  `<t>.` followed by the raw body. A receiver can reject deliveries older than the tolerance; within the tolerance,
+  dedupe on the CloudEvents `id`. Receivers must not fall back to the deprecated header. See "Verifying deliveries"
+  in the README.
 - `verify()` and `VerifyError` for Rust receivers: constant-time signature check plus a timestamp tolerance.
 
 ### Deprecated
