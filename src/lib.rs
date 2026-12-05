@@ -31,10 +31,31 @@ pub struct Webhooks {
     observer: Arc<dyn Observer>,
 }
 
+/// UTC `YYYY-MM-DDTHH:MM:SS.mmmZ` for unix milliseconds (CloudEvents `time`).
+fn rfc3339_millis(at_ms: u64) -> String {
+    let (secs, ms) = (at_ms / 1000, at_ms % 1000);
+    let (days, rem) = (secs / 86_400, secs % 86_400);
+    // Howard Hinnant's civil_from_days, counting from 0000-03-01 so leap days end the year.
+    let z = days + 719_468;
+    let era = z / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + u64::from(month <= 2);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}.{ms:03}Z",
+        rem / 3600,
+        rem / 60 % 60,
+        rem % 60
+    )
+}
+
 pub fn cloud_event(ev: &DirectoryEvent, source: &str) -> serde_json::Value {
     let ev = redact_event(ev.clone());
-    let time =
-        humantime::format_rfc3339_millis(UNIX_EPOCH + Duration::from_millis(ev.at_ms)).to_string();
+    let time = rfc3339_millis(ev.at_ms);
     json!({
         "specversion": "1.0",
         // Stable, so a receiver can drop an event sent twice (a cluster resends after a leader
@@ -234,6 +255,21 @@ impl EventSink for Webhooks {
 mod tests {
     use super::*;
     use talaan_core::{Entry, EventKind};
+
+    #[test]
+    fn cloud_event_time_is_rfc3339_millis() {
+        // Known answers: the epoch, a leap day, 2100 (not a leap year), and the docs example.
+        for (ms, want) in [
+            (0, "1970-01-01T00:00:00.000Z"),
+            (5, "1970-01-01T00:00:00.005Z"),
+            (951_782_400_000, "2000-02-29T00:00:00.000Z"),
+            (4_107_542_400_000, "2100-03-01T00:00:00.000Z"),
+            (253_402_300_799_999, "9999-12-31T23:59:59.999Z"),
+            (1_795_947_302_114, "2026-11-29T10:15:02.114Z"),
+        ] {
+            assert_eq!(rfc3339_millis(ms), want, "at_ms={ms}");
+        }
+    }
 
     #[test]
     fn event_shape_and_signature() {

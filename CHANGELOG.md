@@ -6,6 +6,9 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+- Dropped the direct `humantime` dependency (RUSTSEC-2026-0542, unmaintained). The CloudEvents `time` is formatted with std, with the same output.
+
 ## [0.5.0] - 2026-12-05
 
 ### Added
